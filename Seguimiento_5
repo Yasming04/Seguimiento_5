@@ -1,0 +1,300 @@
+import time, machine, socket, _thread, network
+from machine import Pin
+import dht
+
+# ---- CONFIGURACIÓN ----
+WIFI_SSID = "moto g75 5G_9864"
+WIFI_PASS = "Pluto0401"
+
+DHT_PIN = 4
+BUZZER_PIN = 27
+BUTTON_PIN = 14
+LED_PIN = 2
+
+TEMP_UMBRAL = 30.0
+HUM_UMBRAL = 70.0
+READ_EVERY = 3
+
+# ---- ESTADO ----
+state = {
+    "temp": 0,
+    "hum": 0,
+    "alarm_active": False,
+    "alarm_silenced": False,
+    "panic": False,
+    "led_on": False
+}
+
+# ---- CONEXIÓN WIFI ----
+def conectar_wifi():
+    wlan = network.WLAN(network.STA_IF)
+    wlan.active(True)
+    if not wlan.isconnected():
+        print("Conectando a Wi-Fi...")
+        wlan.connect(WIFI_SSID, WIFI_PASS)
+        count = 0
+        while not wlan.isconnected() and count < 25:
+            print(".", end="")
+            time.sleep(1)
+            count += 1
+    if wlan.isconnected():
+        print("\n✅ Conectado al Wi-Fi")
+        print("IP:", wlan.ifconfig()[0])
+        return wlan
+    else:
+        print("\n❌ No se pudo conectar al Wi-Fi")
+        return None
+
+wlan = conectar_wifi()
+if not wlan or not wlan.isconnected():
+    raise SystemExit("No se pudo establecer conexión WiFi")
+
+# ---- HARDWARE ----
+sensor_pin = Pin(DHT_PIN, Pin.IN, Pin.PULL_UP)
+sensor = dht.DHT11(sensor_pin)
+buzzer = Pin(BUZZER_PIN, Pin.OUT)
+led = Pin(LED_PIN, Pin.OUT)
+button = Pin(BUTTON_PIN, Pin.IN, Pin.PULL_UP)
+
+buzzer.value(0)
+led.value(0)
+
+# ---- FUNCIONES ----
+def read_sensor():
+    try:
+        sensor.measure()
+        t = sensor.temperature()
+        h = sensor.humidity()
+        return t, h
+    except:
+        return None, None
+
+def handle_buzzer():
+    alarm_t = state["temp"] >= TEMP_UMBRAL
+    alarm_h = state["hum"] >= HUM_UMBRAL
+    if alarm_t or alarm_h:
+        buzzer.value(1)
+        led.value(1)
+        state["alarm_active"] = True
+    else:
+        buzzer.value(0)
+        if not state["led_on"]:
+            led.value(0)
+        state["alarm_active"] = False
+
+def panic_irq(pin):
+    if pin.value() == 0:
+        state["panic"] = not state["panic"]
+        if state["panic"]:
+            buzzer.value(1)
+            led.value(1)
+        else:
+            buzzer.value(0)
+            if not state["led_on"]:
+                led.value(0)
+
+button.irq(trigger=Pin.IRQ_FALLING, handler=panic_irq)
+
+# ---- PÁGINA WEB ----
+PAGE = """\
+HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>ESP32 — Monitor ambiental</title>
+<meta http-equiv="refresh" content="5">
+<style>
+body {{
+  font-family: Arial;
+  background:#f4f6f7;
+  color:#222;
+  text-align:center;
+}}
+.box {{
+  background:#fff;
+  margin:30px auto;
+  width:90%;
+  max-width:600px;
+  border-radius:12px;
+  padding:20px;
+  box-shadow:0 0 10px rgba(0,0,0,0.15);
+}}
+canvas {{
+  width:90%;
+  height:220px;
+  background:#e9ecef;
+  border-radius:8px;
+  border:1px solid #ccc;
+}}
+a {{
+  color:#0078D7;
+  text-decoration:none;
+  margin:5px;
+  font-weight:bold;
+}}
+h2 {{
+  color:#ff6600;
+}}
+.status {{
+  padding:8px;
+  border-radius:8px;
+  display:inline-block;
+  margin-bottom:10px;
+  font-weight:bold;
+}}
+.ok {{ background:#d4edda; color:#155724; }}
+.alarm {{ background:#fff3cd; color:#856404; }}
+.panic {{ background:#f8d7da; color:#721c24; }}
+.legend {{
+  margin-top:10px;
+  display:flex;
+  justify-content:center;
+  gap:20px;
+  font-size:14px;
+}}
+.legend span {{
+  display:flex;
+  align-items:center;
+}}
+.legend div {{
+  width:14px;
+  height:14px;
+  margin-right:6px;
+  border-radius:3px;
+}}
+</style>
+</head>
+<body>
+<div class="box">
+<h2>🌡 ESP32 Monitor Ambiental</h2>
+<p>Temperatura: <b>{T}</b> °C<br>Humedad: <b>{H}</b> %</p>
+<div class="status {C}">{S}</div>
+<canvas id="chart"></canvas>
+
+<!-- Leyenda fuera del gráfico -->
+<div class="legend">
+  <span><div style="background:#ff6600"></div>Temperatura</span>
+  <span><div style="background:#0078D7"></div>Humedad</span>
+</div>
+
+<br>
+<a href="/led_on">LED ON</a> |
+<a href="/led_off">LED OFF</a> |
+<a href="/panic_toggle">PANICO ON/OFF</a>
+</div>
+
+<script>
+// --- Datos locales ---
+var temp = {T};
+var hum = {H};
+var temps = JSON.parse(localStorage.getItem("temps")) || [];
+var hums = JSON.parse(localStorage.getItem("hums")) || [];
+temps.push(temp);
+hums.push(hum);
+if (temps.length > 20) {{ temps.shift(); hums.shift(); }}
+localStorage.setItem("temps", JSON.stringify(temps));
+localStorage.setItem("hums", JSON.stringify(hums));
+
+// --- Dibujar gráfica limpia ---
+var c = document.getElementById("chart");
+var ctx = c.getContext("2d");
+ctx.fillStyle = "#e9ecef";
+ctx.fillRect(0, 0, c.width, c.height);
+
+// Líneas de referencia suaves
+ctx.strokeStyle = "#ddd";
+ctx.lineWidth = 1;
+for (var i=40; i<c.height; i+=40) {{
+  ctx.beginPath();
+  ctx.moveTo(0, i);
+  ctx.lineTo(c.width, i);
+  ctx.stroke();
+}}
+
+// Temperatura (naranja)
+ctx.strokeStyle = "#ff6600";
+ctx.lineWidth = 2;
+ctx.beginPath();
+for (var i=0; i<temps.length; i++) {{
+  var x = (i / (temps.length-1)) * c.width;
+  var y = c.height - temps[i]*2;
+  if (i==0) ctx.moveTo(x, y);
+  else ctx.lineTo(x, y);
+}}
+ctx.stroke();
+
+// Humedad (azul)
+ctx.strokeStyle = "#0078D7";
+ctx.lineWidth = 2;
+ctx.beginPath();
+for (var i=0; i<hums.length; i++) {{
+  var x = (i / (hums.length-1)) * c.width;
+  var y = c.height - hums[i]*2;
+  if (i==0) ctx.moveTo(x, y);
+  else ctx.lineTo(x, y);
+}}
+ctx.stroke();
+</script>
+</body>
+</html>
+"""
+
+# ---- SERVIDOR WEB ----
+def serve_web():
+    ip = wlan.ifconfig()[0]
+    print("🌐 Servidor web activo en: http://{}/".format(ip))
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(('', 80))
+    s.listen(1)
+    while True:
+        try:
+            cl, addr = s.accept()
+            req = cl.recv(512).decode()
+            if "/led_on" in req:
+                led.value(1)
+                state["led_on"] = True
+            elif "/led_off" in req:
+                led.value(0)
+                state["led_on"] = False
+            elif "/panic_toggle" in req:
+                state["panic"] = not state["panic"]
+                if state["panic"]:
+                    buzzer.value(1)
+                    led.value(1)
+                else:
+                    buzzer.value(0)
+                    if not state["led_on"]:
+                        led.value(0)
+
+            # Estado visual
+            if state["panic"]:
+                estado = "PÁNICO"; color = "panic"
+            elif state["alarm_active"]:
+                estado = "ALARMA"; color = "alarm"
+            else:
+                estado = "NORMAL"; color = "ok"
+
+            html = PAGE.format(
+                T=state["temp"], H=state["hum"], S=estado, C=color
+            )
+            cl.send(html)
+            cl.close()
+        except OSError:
+            try:
+                cl.close()
+            except:
+                pass
+
+# ---- BUCLE SENSOR ----
+def sensor_loop():
+    while True:
+        t, h = read_sensor()
+        if t is not None:
+            state["temp"], state["hum"] = t, h
+            handle_buzzer()
+        time.sleep(READ_EVERY)
+
+_thread.start_new_thread(sensor_loop, ())
+serve_web()
